@@ -1,0 +1,465 @@
+import React, { useState, useEffect } from 'react';
+import { Crown, Shield, Swords, Users } from 'lucide-react';
+
+const CastleConquest = () => {
+  const [gameState, setGameState] = useState(null);
+  const [roomCode, setRoomCode] = useState('');
+  const [inputCode, setInputCode] = useState('');
+  const [playerSide, setPlayerSide] = useState(null); // 'blue' or 'red'
+  const [selectedUnit, setSelectedUnit] = useState(null);
+  const [message, setMessage] = useState('');
+
+  // Castle positions (fixed map structure)
+  const castles = [
+    { id: 0, x: 200, y: 50, connections: [1, 2] }, // Blue main - 2 exits
+    { id: 1, x: 150, y: 130, connections: [0, 3] },
+    { id: 2, x: 300, y: 130, connections: [0, 3, 4] },
+    { id: 3, x: 225, y: 210, connections: [1, 2, 5] },
+    { id: 4, x: 350, y: 210, connections: [2, 5, 8] },
+    { id: 5, x: 250, y: 290, connections: [3, 4, 6, 7] },
+    { id: 6, x: 150, y: 370, connections: [5, 7] },
+    { id: 7, x: 250, y: 450, connections: [5, 6, 8, 9] },
+    { id: 8, x: 350, y: 370, connections: [4, 7, 9] },
+    { id: 9, x: 250, y: 530, connections: [7, 8] }, // Red main
+  ];
+
+  const initializeGame = (side) => {
+    return {
+      blue: {
+        castles: [0],
+        mainCastle: 0,
+        attacker: 0,
+        defender: 0,
+        attackerOrigin: 0
+      },
+      red: {
+        castles: [9],
+        mainCastle: 9,
+        attacker: 9,
+        defender: 9,
+        attackerOrigin: 9
+      },
+      currentTurn: 'blue',
+      winner: null,
+      movePhase: 'selectUnit'
+    };
+  };
+
+  const joinRoom = async (code, side) => {
+    try {
+      const result = await window.storage.get(`game_${code}`, true);
+      let game;
+      
+      if (result) {
+        game = JSON.parse(result.value);
+      } else {
+        game = initializeGame(side);
+        await window.storage.set(`game_${code}`, JSON.stringify(game), true);
+      }
+      
+      setGameState(game);
+      setRoomCode(code);
+      setPlayerSide(side);
+      setMessage(`Joined as ${side.toUpperCase()} team`);
+    } catch (error) {
+      const game = initializeGame(side);
+      await window.storage.set(`game_${code}`, JSON.stringify(game), true);
+      setGameState(game);
+      setRoomCode(code);
+      setPlayerSide(side);
+      setMessage(`Created room as ${side.toUpperCase()} team`);
+    }
+  };
+
+  const updateGame = async (newState) => {
+    await window.storage.set(`game_${roomCode}`, JSON.stringify(newState), true);
+    setGameState(newState);
+  };
+
+  const pollGame = async () => {
+    if (!roomCode) return;
+    try {
+      const result = await window.storage.get(`game_${roomCode}`, true);
+      if (result) {
+        const game = JSON.parse(result.value);
+        setGameState(game);
+      }
+    } catch (error) {
+      console.error('Poll error:', error);
+    }
+  };
+
+  useEffect(() => {
+    if (roomCode) {
+      const interval = setInterval(pollGame, 2000);
+      return () => clearInterval(interval);
+    }
+  }, [roomCode]);
+
+  const getReachableCastles = (fromCastle, maxMoves, ownedCastlesOnly = false, ownedCastles = []) => {
+    const reachable = new Set();
+    const queue = [{ id: fromCastle, moves: 0 }];
+    const visited = new Set([fromCastle]);
+
+    while (queue.length > 0) {
+      const { id, moves } = queue.shift();
+      
+      if (moves < maxMoves) {
+        for (const nextId of castles[id].connections) {
+          if (ownedCastlesOnly && !ownedCastles.includes(nextId)) {
+            continue;
+          }
+          
+          if (!visited.has(nextId)) {
+            visited.add(nextId);
+            reachable.add(nextId);
+            queue.push({ id: nextId, moves: moves + 1 });
+          }
+        }
+      }
+    }
+
+    return Array.from(reachable);
+  };
+
+  const handleUnitSelect = (unit) => {
+    if (gameState.currentTurn !== playerSide) {
+      setMessage("Not your turn!");
+      return;
+    }
+    setSelectedUnit(unit);
+    setMessage(`Selected ${unit === 'A' ? 'Attacker' : 'Defender'}. Click a castle to move.`);
+  };
+
+  const handleCastleClick = async (castleId) => {
+    if (!selectedUnit || gameState.currentTurn !== playerSide) return;
+
+    const myTeam = gameState[playerSide];
+    const enemyTeam = gameState[playerSide === 'blue' ? 'red' : 'blue'];
+    const enemySide = playerSide === 'blue' ? 'red' : 'blue';
+    
+    if (selectedUnit === 'A') {
+      const currentPos = myTeam.attacker;
+      const reachable = getReachableCastles(currentPos, 1);
+      
+      if (!reachable.includes(castleId)) {
+        setMessage("Attacker can only move to adjacent castles!");
+        return;
+      }
+
+      const newState = { ...gameState };
+      
+      // Check if enemy defender is at target
+      if (enemyTeam.defender === castleId) {
+        setMessage("Attack failed! Enemy defender present. Attacker returned.");
+        newState[playerSide].attacker = myTeam.attackerOrigin;
+        await updateGame(newState);
+        setSelectedUnit(null);
+        return;
+      }
+
+      // NEW RULE: Check if enemy attacker is at target
+      if (enemyTeam.attacker === castleId) {
+        // Enemy attacker returns to origin, My attacker captures the castle
+        newState[enemySide].attacker = enemyTeam.attackerOrigin;
+        newState[playerSide].attacker = castleId;
+        newState[playerSide].attackerOrigin = castleId;
+        
+        // Remove castle from enemy if they owned it
+        if (enemyTeam.castles.includes(castleId)) {
+          newState[enemySide].castles = enemyTeam.castles.filter(c => c !== castleId);
+        }
+        
+        // Add castle to my team if not already owned
+        if (!myTeam.castles.includes(castleId)) {
+          newState[playerSide].castles.push(castleId);
+        }
+        
+        setMessage("Enemy attacker defeated! Castle captured!");
+        
+        // Check win conditions
+        if (newState[playerSide].castles.includes(enemyTeam.mainCastle)) {
+          newState.winner = playerSide;
+          setMessage(`${playerSide.toUpperCase()} WINS! Enemy main castle captured!`);
+        } else if (newState[playerSide].castles.length >= 6) {
+          newState.winner = playerSide;
+          setMessage(`${playerSide.toUpperCase()} WINS! Controlled 6+ castles!`);
+        }
+        
+        await updateGame(newState);
+        setSelectedUnit(null);
+        return;
+      }
+
+      // Normal movement and capture
+      newState[playerSide].attacker = castleId;
+      newState[playerSide].attackerOrigin = castleId;
+
+      // If enemy castle without defender, capture it
+      if (enemyTeam.castles.includes(castleId)) {
+        newState[enemySide].castles = enemyTeam.castles.filter(c => c !== castleId);
+        newState[playerSide].castles.push(castleId);
+        setMessage("Enemy castle captured!");
+      } else if (!myTeam.castles.includes(castleId) && !enemyTeam.castles.includes(castleId)) {
+        // Neutral castle
+        newState[playerSide].castles.push(castleId);
+        setMessage("Neutral castle captured!");
+      } else {
+        setMessage("Attacker moved!");
+      }
+
+      // Check win conditions
+      if (newState[playerSide].castles.includes(enemyTeam.mainCastle)) {
+        newState.winner = playerSide;
+        setMessage(`${playerSide.toUpperCase()} WINS! Enemy main castle captured!`);
+      } else if (newState[playerSide].castles.length >= 6) {
+        newState.winner = playerSide;
+        setMessage(`${playerSide.toUpperCase()} WINS! Controlled 6+ castles!`);
+      }
+
+      await updateGame(newState);
+      setSelectedUnit(null);
+
+    } else if (selectedUnit === 'D') {
+      // Defender can ONLY move to own team's castles
+      if (!myTeam.castles.includes(castleId)) {
+        setMessage("Defender can only move to YOUR castles!");
+        return;
+      }
+
+      const currentPos = myTeam.defender;
+      
+      // NEW RULE: Defender MUST move (cannot stay in same castle)
+      if (castleId === currentPos) {
+        setMessage("Defender must MOVE! Cannot stay in the same castle.");
+        return;
+      }
+      
+      // Defender can only move through owned castles (connected path)
+      const reachable = getReachableCastles(currentPos, 2, true, myTeam.castles);
+      
+      if (!reachable.includes(castleId)) {
+        setMessage("Defender can't reach that castle! Need connected path through YOUR castles.");
+        return;
+      }
+
+      const newState = { ...gameState };
+      newState[playerSide].defender = castleId;
+      await updateGame(newState);
+      setSelectedUnit(null);
+      setMessage("Defender moved!");
+    }
+  };
+
+  const endTurn = async () => {
+    if (gameState.currentTurn !== playerSide) {
+      setMessage("Not your turn!");
+      return;
+    }
+
+    const newState = { ...gameState };
+    newState.currentTurn = playerSide === 'blue' ? 'red' : 'blue';
+    await updateGame(newState);
+    setSelectedUnit(null);
+    setMessage("Turn ended. Waiting for opponent...");
+  };
+
+  if (!gameState) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gradient-to-br from-slate-900 via-blue-900 to-slate-900">
+        <div className="bg-slate-800 p-8 rounded-lg shadow-2xl border-2 border-blue-500 max-w-md w-full">
+          <div className="flex items-center justify-center mb-6">
+            <Crown className="w-12 h-12 text-yellow-400 mr-2" />
+            <h1 className="text-3xl font-bold text-white">Castle Conquest</h1>
+          </div>
+          
+          <div className="space-y-4">
+            <input
+              type="text"
+              placeholder="Enter Room Code"
+              className="w-full p-3 rounded bg-slate-700 text-white border border-slate-600 focus:border-blue-400 focus:outline-none"
+              value={inputCode}
+              onChange={(e) => setInputCode(e.target.value.toUpperCase())}
+            />
+            
+            <div className="grid grid-cols-2 gap-4">
+              <button
+                onClick={() => joinRoom(inputCode || 'ROOM1', 'blue')}
+                className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded transition flex items-center justify-center"
+              >
+                <Users className="w-5 h-5 mr-2" />
+                Join Blue
+              </button>
+              <button
+                onClick={() => joinRoom(inputCode || 'ROOM1', 'red')}
+                className="bg-red-600 hover:bg-red-700 text-white font-bold py-3 px-4 rounded transition flex items-center justify-center"
+              >
+                <Users className="w-5 h-5 mr-2" />
+                Join Red
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-6 text-slate-300 text-sm space-y-2">
+            <p className="font-bold text-white">How to Play:</p>
+            <p>• Capture enemy main castle OR control 6+ castles to win</p>
+            <p>• Attacker (A): Moves 1 space, captures castles</p>
+            <p>• Defender (D): Moves 2 spaces, MUST move each turn</p>
+            <p>• A vs A: First attacker wins, enemy returns home</p>
+            <p>• You can only see YOUR castles (fog of war!)</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const myTeam = gameState[playerSide];
+  const enemyTeam = gameState[playerSide === 'blue' ? 'red' : 'blue'];
+  const isMyTurn = gameState.currentTurn === playerSide;
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-900 to-slate-900 p-4">
+      <div className="max-w-4xl mx-auto">
+        {/* Header */}
+        <div className="bg-slate-800 rounded-lg p-4 mb-4 border-2 border-blue-500">
+          <div className="flex justify-between items-center">
+            <div>
+              <h1 className="text-2xl font-bold text-white flex items-center">
+                <Crown className="w-6 h-6 mr-2 text-yellow-400" />
+                Castle Conquest
+              </h1>
+              <p className="text-slate-300 text-sm">Room: {roomCode} | You: {playerSide.toUpperCase()}</p>
+            </div>
+            <div className="text-right">
+              <p className={`text-lg font-bold ${isMyTurn ? 'text-green-400' : 'text-red-400'}`}>
+                {isMyTurn ? 'YOUR TURN' : 'OPPONENT TURN'}
+              </p>
+              <p className="text-slate-300 text-sm">Your Castles: {myTeam.castles.length}</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Winner */}
+        {gameState.winner && (
+          <div className={`bg-${gameState.winner === playerSide ? 'green' : 'red'}-600 text-white text-center py-4 rounded-lg mb-4 text-2xl font-bold`}>
+            {gameState.winner === playerSide ? '🎉 YOU WIN! 🎉' : '😞 YOU LOSE 😞'}
+          </div>
+        )}
+
+        {/* Message */}
+        {message && (
+          <div className="bg-blue-600 text-white text-center py-2 rounded-lg mb-4">
+            {message}
+          </div>
+        )}
+
+        {/* Controls */}
+        <div className="bg-slate-800 rounded-lg p-4 mb-4 border border-slate-600">
+          <div className="flex gap-4 items-center justify-between">
+            <div className="flex gap-4">
+              <button
+                onClick={() => handleUnitSelect('A')}
+                disabled={!isMyTurn || gameState.winner}
+                className={`px-6 py-3 rounded font-bold transition flex items-center ${
+                  selectedUnit === 'A' ? 'bg-yellow-500 text-black' : 'bg-slate-700 text-white hover:bg-slate-600'
+                } disabled:opacity-50 disabled:cursor-not-allowed`}
+              >
+                <Swords className="w-5 h-5 mr-2" />
+                Move Attacker (A)
+              </button>
+              <button
+                onClick={() => handleUnitSelect('D')}
+                disabled={!isMyTurn || gameState.winner}
+                className={`px-6 py-3 rounded font-bold transition flex items-center ${
+                  selectedUnit === 'D' ? 'bg-yellow-500 text-black' : 'bg-slate-700 text-white hover:bg-slate-600'
+                } disabled:opacity-50 disabled:cursor-not-allowed`}
+              >
+                <Shield className="w-5 h-5 mr-2" />
+                Move Defender (D)
+              </button>
+            </div>
+            <button
+              onClick={endTurn}
+              disabled={!isMyTurn || gameState.winner}
+              className="bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-8 rounded transition disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              End Turn
+            </button>
+          </div>
+        </div>
+
+        {/* Map */}
+        <div className="bg-slate-800 rounded-lg p-8 border border-slate-600">
+          <svg width="500" height="600" className="mx-auto">
+            {/* Draw connections */}
+            {castles.map(castle => 
+              castle.connections.map(connId => (
+                <line
+                  key={`${castle.id}-${connId}`}
+                  x1={castle.x}
+                  y1={castle.y}
+                  x2={castles[connId].x}
+                  y2={castles[connId].y}
+                  stroke="#475569"
+                  strokeWidth="3"
+                />
+              ))
+            )}
+
+            {/* Draw castles */}
+            {castles.map(castle => {
+              const isMine = myTeam.castles.includes(castle.id);
+              const isMainCastle = castle.id === myTeam.mainCastle;
+              const hasMyAttacker = myTeam.attacker === castle.id;
+              const hasMyDefender = myTeam.defender === castle.id;
+              
+              let fillColor = '#64748b'; // Neutral gray
+              if (isMine) {
+                fillColor = playerSide === 'blue' ? '#3b82f6' : '#ef4444';
+              }
+
+              return (
+                <g key={castle.id}>
+                  <circle
+                    cx={castle.x}
+                    cy={castle.y}
+                    r={isMainCastle ? 28 : 22}
+                    fill={fillColor}
+                    stroke={isMainCastle ? '#fbbf24' : '#1e293b'}
+                    strokeWidth={isMainCastle ? 5 : 3}
+                    className="cursor-pointer hover:opacity-80 transition"
+                    onClick={() => handleCastleClick(castle.id)}
+                  />
+                  
+                  {/* Show units on MY castles */}
+                  {hasMyAttacker && (
+                    <text x={castle.x} y={castle.y - 35} textAnchor="middle" fill="white" fontSize="24" fontWeight="bold">
+                      ⚔️
+                    </text>
+                  )}
+                  {hasMyDefender && (
+                    <text x={castle.x} y={castle.y + 45} textAnchor="middle" fill="white" fontSize="24" fontWeight="bold">
+                      🛡️
+                    </text>
+                  )}
+                  
+                  <text x={castle.x} y={castle.y + 6} textAnchor="middle" fill="white" fontSize="14" fontWeight="bold">
+                    {castle.id}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+
+          <div className="mt-4 text-slate-300 text-sm text-center space-y-1">
+            <p>🔵 Blue Castles | 🔴 Red Castles | ⚪ Neutral Castles</p>
+            <p>⚔️ Your Attacker | 🛡️ Your Defender (only visible on YOUR castles)</p>
+            <p className="text-yellow-300 font-bold">👑 Gold border = Main Castle</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default CastleConquest;
